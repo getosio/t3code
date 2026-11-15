@@ -67,16 +67,24 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
   ProviderAdapterRegistryV2,
   Effect.gen(function* () {
     const instances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+    // Adapter identity is the process-local launch revision, including resolved-secret rebuilds.
+    const adapters = new WeakMap<object, ProviderAdapter.ProviderAdapterV2["Service"]>();
     return ProviderAdapterRegistryV2.of({
       get: Effect.fn("ProviderAdapterRegistryV2.get")(function (instanceId) {
         return instances.getInstance(instanceId).pipe(
           Effect.flatMap((instance) => {
             if (instance === undefined)
               return new ProviderAdapterRegistryLookupError({ instanceId });
+            const cached = adapters.get(instance);
+            if (cached !== undefined) return Effect.succeed(cached);
             const adapter = instance.orchestrationAdapter;
             const auth = instance.auth;
-            if (!auth) return Effect.succeed(adapter);
-            return Effect.succeed({
+            if (!auth) {
+              const stable = { ...adapter };
+              adapters.set(instance, stable);
+              return Effect.succeed(stable);
+            }
+            const guarded = {
               ...adapter,
               openSession: (input) => {
                 const open = Effect.gen(function* () {
@@ -122,7 +130,9 @@ export const layerFromProviderInstanceRegistry: Layer.Layer<
                   ),
                 );
               },
-            } satisfies ProviderAdapter.ProviderAdapterV2["Service"]);
+            } satisfies ProviderAdapter.ProviderAdapterV2["Service"];
+            adapters.set(instance, guarded);
+            return Effect.succeed(guarded);
           }),
         );
       }),

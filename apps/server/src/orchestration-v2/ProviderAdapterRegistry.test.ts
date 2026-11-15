@@ -13,6 +13,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as ProviderAuthFlow from "@t3tools/provider-core/server/providerAuthFlow";
@@ -76,8 +77,8 @@ it.effect("routes two configured instances of the same driver independently", ()
   Effect.gen(function* () {
     const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
 
-    assert.strictEqual(yield* registry.get(personalId), personalAdapter);
-    assert.strictEqual(yield* registry.get(workId), workAdapter);
+    assert.strictEqual((yield* registry.get(personalId)).instanceId, personalId);
+    assert.strictEqual((yield* registry.get(workId)).instanceId, workId);
     assert.deepEqual(yield* registry.list(), [personalId, workId]);
   }).pipe(Effect.provide(layerTest)),
 );
@@ -116,6 +117,7 @@ it.effect(
         ),
       );
       const adapter = yield* registry.get(personalId);
+      assert.strictEqual(yield* registry.get(personalId), adapter);
       const error = yield* adapter
         .openSession({
           threadId: ThreadId.make("new-thread"),
@@ -195,4 +197,27 @@ it.effect("interrupts admitted session startup when a shared peer signs out", ()
     yield* Deferred.await(stopped);
     assert.isTrue(Exit.isFailure(yield* Fiber.await(startup)));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+);
+
+it.effect("advances launch identity when an instance rebuild keeps its adapter", () =>
+  Effect.gen(function* () {
+    const current = yield* Ref.make(instances[0]);
+    yield* Effect.gen(function* () {
+      const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const original = yield* registry.get(personalId);
+      assert.strictEqual(yield* registry.get(personalId), original);
+      yield* Ref.set(current, { ...instances[0] });
+      assert.notStrictEqual(yield* registry.get(personalId), original);
+    }).pipe(
+      Effect.provide(
+        ProviderAdapterRegistry.layerFromProviderInstanceRegistry.pipe(
+          Layer.provide(
+            Layer.mock(ProviderInstanceRegistry.ProviderInstanceRegistry)({
+              getInstance: () => Ref.get(current),
+            }),
+          ),
+        ),
+      ),
+    );
+  }),
 );

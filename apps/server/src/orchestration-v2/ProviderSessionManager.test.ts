@@ -558,6 +558,11 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
 });
 
 function layerTest(input: {
+  readonly registryLayer?: Layer.Layer<
+    ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+    never,
+    McpProviderSessions.McpProviderSessions
+  >;
   readonly state: Ref.Ref<TestProviderRuntimeState>;
   readonly idleTimeoutMs: number;
   readonly maxIdlePinMs?: number;
@@ -600,33 +605,35 @@ function layerTest(input: {
           : input.failReleaseEventWrites
             ? layerFailingReleaseEventSink
             : layerTestEventSink;
-  const layerRegistry = Layer.unwrap(
-    makeProviderAdapter(input.state, {
-      failEventStream: input.failEventStream ?? false,
-      ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
-      ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
-      ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
-      ...(input.hasPendingBackgroundWork === undefined
-        ? {}
-        : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
-      ...(input.hasPendingBackgroundWorkForThread === undefined
-        ? {}
-        : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
-      ...(input.backgroundTasksEndWithProcess === undefined
-        ? {}
-        : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
-      ...(input.hangSessionScopeClose === undefined
-        ? {}
-        : { hangSessionScopeClose: input.hangSessionScopeClose }),
-      ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
-      ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
-      ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
-      ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
-      ...(input.scopeCloseReached === undefined
-        ? {}
-        : { scopeCloseReached: input.scopeCloseReached }),
-    }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
-  );
+  const layerRegistry =
+    input.registryLayer ??
+    Layer.unwrap(
+      makeProviderAdapter(input.state, {
+        failEventStream: input.failEventStream ?? false,
+        ...(input.capabilities === undefined ? {} : { capabilities: input.capabilities }),
+        ...(input.mcpConfigs === undefined ? {} : { mcpConfigs: input.mcpConfigs }),
+        ...(input.beforeOpen === undefined ? {} : { beforeOpen: input.beforeOpen }),
+        ...(input.hasPendingBackgroundWork === undefined
+          ? {}
+          : { hasPendingBackgroundWork: input.hasPendingBackgroundWork }),
+        ...(input.hasPendingBackgroundWorkForThread === undefined
+          ? {}
+          : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
+        ...(input.backgroundTasksEndWithProcess === undefined
+          ? {}
+          : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
+        ...(input.hangSessionScopeClose === undefined
+          ? {}
+          : { hangSessionScopeClose: input.hangSessionScopeClose }),
+        ...(input.startTurn === undefined ? {} : { startTurn: input.startTurn }),
+        ...(input.interruptTurn === undefined ? {} : { interruptTurn: input.interruptTurn }),
+        ...(input.beforeUnload === undefined ? {} : { beforeUnload: input.beforeUnload }),
+        ...(input.spawnBeforeOpen === undefined ? {} : { spawnBeforeOpen: input.spawnBeforeOpen }),
+        ...(input.scopeCloseReached === undefined
+          ? {}
+          : { scopeCloseReached: input.scopeCloseReached }),
+      }).pipe(Effect.map(ProviderAdapterRegistry.layerSingle)),
+    );
   const layerConfiguredMcpRegistry =
     input.pauseResolve === undefined
       ? layerTestMcpRegistry
@@ -3949,4 +3956,269 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+it.effect.each(["endpoint", "credential"] as const)(
+  "ProviderSessionManagerV2 refreshes a captured consumer after %s rotation",
+  (rotation) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const backgroundBusy = yield* Ref.make(false);
+      const beforeResume = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const beforeClose = yield* Ref.make<Effect.Effect<void>>(Effect.void);
+      const resumeEntered = yield* Deferred.make<void>();
+      const resumeAllowed = yield* Deferred.make<void>();
+      const closeEntered = yield* Deferred.make<void>();
+      const closeAllowed = yield* Deferred.make<void>();
+      const launch = yield* Ref.make({
+        endpoint: "http://localhost:10001",
+        credential: "fixture-a",
+      });
+      const consumed = yield* Ref.make<{ endpoint: string; credential: string } | undefined>(
+        undefined,
+      );
+      const registryLayer = Layer.effect(
+        ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+        Effect.gen(function* () {
+          const mcp = yield* McpProviderSessions.McpProviderSessions;
+          let cached:
+            | {
+                launch: { endpoint: string; credential: string };
+                adapter: ProviderAdapter.ProviderAdapterV2["Service"];
+              }
+            | undefined;
+          return ProviderAdapterRegistry.ProviderAdapterRegistryV2.of({
+            get: () =>
+              Effect.gen(function* () {
+                const current = yield* Ref.get(launch);
+                if (cached?.launch === current) return cached.adapter;
+                const base = yield* makeProviderAdapter(state, {
+                  hasPendingBackgroundWork: Ref.get(backgroundBusy),
+                }).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, mcp));
+                const adapter = {
+                  ...base,
+                  openSession: (input: ProviderAdapter.ProviderAdapterV2OpenSessionInput) =>
+                    base.openSession(input).pipe(
+                      Effect.tap(() =>
+                        Effect.addFinalizer(() =>
+                          Ref.getAndSet(beforeClose, Effect.void).pipe(Effect.flatten),
+                        ),
+                      ),
+                      Effect.map((runtime) => ({
+                        ...runtime,
+                        resumeThread: (input: Parameters<typeof runtime.resumeThread>[0]) =>
+                          Ref.getAndSet(beforeResume, Effect.void).pipe(
+                            Effect.flatten,
+                            Effect.andThen(runtime.resumeThread(input)),
+                            Effect.tap(() => Ref.set(consumed, current)),
+                          ),
+                        compactThread: () => Ref.set(consumed, current),
+                        startTurn: () => Ref.set(consumed, current),
+                      })),
+                    ),
+                };
+                cached = { launch: current, adapter };
+                return adapter;
+              }),
+            list: () => Effect.succeed([modelSelection.instanceId]),
+          });
+        }),
+      );
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("freshness-thread");
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const input = { threadId, providerSessionId, modelSelection, runtimePolicy };
+        const previous = yield* manager.open(input);
+        const siblingId = ThreadId.make("freshness-sibling");
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId: siblingId, now })],
+        });
+        yield* manager.open({ ...input, threadId: siblingId });
+        const providerThread = {
+          ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+          nativeConversationHeadRef: {
+            driver: CODEX_DRIVER,
+            nativeId: "fixture-head",
+            strength: "strong" as const,
+          },
+        };
+        yield* previous.resumeThread({ providerThread, threadId, modelSelection, runtimePolicy });
+        yield* Ref.set(
+          beforeResume,
+          Deferred.succeed(resumeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(resumeAllowed)),
+          ),
+        );
+        const resuming = yield* previous
+          .resumeThread({
+            providerThread: {
+              ...providerThread,
+              nativeThreadRef: {
+                driver: CODEX_DRIVER,
+                nativeId: "native-concurrent",
+                strength: "strong",
+              },
+            },
+            threadId,
+          })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(resumeEntered);
+        yield* Ref.update(launch, (current) =>
+          rotation === "endpoint"
+            ? { ...current, endpoint: "http://localhost:10002" }
+            : { ...current, credential: "fixture-b" },
+        );
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        const turnInput: ProviderAdapter.ProviderAdapterV2TurnInput = {
+          appThread: (yield* (yield* ProjectionStore.ProjectionStoreV2).getThreadProjection(
+            threadId,
+          )).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            createdBy: "user",
+            creationSource: "web",
+            messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+            text: "fixture",
+            attachments: [],
+          },
+          modelSelection,
+          runtimePolicy,
+        };
+        yield* eventSink.write({
+          events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "run.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: runId,
+                threadId,
+                ordinal: 1,
+                providerInstanceId: modelSelection.instanceId,
+                modelSelection,
+                providerThreadId: providerThread.id,
+                userMessageId: turnInput.message.messageId,
+                rootNodeId: turnInput.rootNodeId,
+                activeAttemptId: turnInput.attemptId,
+                status: "starting",
+                requestedAt: now,
+                startedAt: null,
+                completedAt: null,
+                checkpointId: null,
+                contextHandoffId: null,
+              },
+            },
+          ],
+        });
+        assert.isTrue(Exit.isFailure(yield* manager.open(input).pipe(Effect.exit)));
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+        yield* Deferred.succeed(resumeAllowed, undefined);
+        yield* Fiber.join(resuming);
+        yield* Ref.set(backgroundBusy, true);
+        assert.isTrue(Exit.isFailure(yield* manager.open(input).pipe(Effect.exit)));
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 0);
+        assert.isTrue(
+          Exit.isFailure(
+            yield* previous.resumeThread({ providerThread, threadId }).pipe(Effect.exit),
+          ),
+        );
+        assert.isTrue(Exit.isFailure(yield* previous.startTurn(turnInput).pipe(Effect.exit)));
+        assert.isTrue(Exit.isFailure(yield* previous.compactThread!(turnInput).pipe(Effect.exit)));
+        yield* Ref.set(backgroundBusy, false);
+        yield* Ref.set(
+          beforeClose,
+          Deferred.succeed(closeEntered, undefined).pipe(
+            Effect.andThen(Deferred.await(closeAllowed)),
+          ),
+        );
+        const refreshing = yield* manager.open(input).pipe(
+          Effect.tapError(() => Deferred.succeed(closeEntered, undefined)),
+          Effect.forkChild,
+        );
+        yield* Deferred.await(closeEntered);
+        const queued = yield* previous.startTurn(turnInput).pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.succeed(closeAllowed, undefined);
+        const fresh = yield* Fiber.join(refreshing);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(queued)));
+        const resumed = yield* fresh.resumeThread({
+          providerThread,
+          threadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        assert.deepStrictEqual(resumed.nativeThreadRef, providerThread.nativeThreadRef);
+        assert.deepStrictEqual(
+          resumed.nativeConversationHeadRef,
+          providerThread.nativeConversationHeadRef,
+        );
+        assert.strictEqual(fresh.providerSession.cwd, previous.providerSession.cwd);
+        assert.strictEqual((yield* Ref.get(state)).openCount, 2);
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+        assert.deepStrictEqual(yield* Ref.get(consumed), yield* Ref.get(launch));
+        yield* Ref.set(consumed, undefined);
+        yield* fresh.compactThread!(turnInput);
+        assert.deepStrictEqual(yield* Ref.get(consumed), yield* Ref.get(launch));
+        assert.isTrue(Exit.isFailure(yield* previous.startTurn(turnInput).pipe(Effect.exit)));
+      }).pipe(Effect.provide(layerTest({ state, registryLayer, idleTimeoutMs: 60_000 })));
+    }),
+);
+
+it.effect.each(["stop", "logout"] as const)(
+  "ProviderSessionManagerV2 cancels pending startup after %s",
+  (cancellation) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const entered = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("freshness-cancel");
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const opening = yield* manager
+          .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (cancellation === "stop") yield* manager.close(providerSessionId);
+        else yield* manager.closeInstance(modelSelection.instanceId);
+        yield* Deferred.succeed(resume, undefined);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(opening)));
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            beforeOpen: () =>
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+          }),
+        ),
+      );
+    }),
 );
