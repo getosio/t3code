@@ -20,6 +20,7 @@ import {
 
 import { loadRepoEnv } from "../../scripts/lib/public-config";
 import { thirdPartyLicensesPlugin } from "../../scripts/lib/third-party-licenses";
+import { aliasPath } from "./vite/aliasPath";
 import { tailwindPlugins } from "./vite/tailwind";
 import { warmBundledDevPlugin } from "./vite/warmBundledDev";
 
@@ -324,10 +325,10 @@ export default defineConfig(() => {
     resolve: {
       tsconfigPaths: true,
       alias: {
-        "@betteroffice/fonts-cjk": new URL(
+        "@betteroffice/fonts-cjk": aliasPath(
           "./src/components/files/office/fonts-cjk.ts",
           import.meta.url,
-        ).pathname,
+        ),
       },
       dedupe: ["react", "react-dom"],
     },
