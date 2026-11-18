@@ -2301,12 +2301,35 @@ export const layerWithOptions = (
                 let existing = (yield* Ref.get(sessions)).get(key);
                 if (existing !== undefined && existing.launchAdapter !== adapter) {
                   const candidate = existing;
+                  const probeThread = candidate.runtime.hasPendingBackgroundWorkForThread;
+                  const ownedProviderThreads =
+                    probeThread === undefined
+                      ? []
+                      : (yield* Effect.forEach([...candidate.attachedThreadIds], (threadId) =>
+                          projectionStore.getThreadRecords(threadId, ["providerThreads"]).pipe(
+                            Effect.map(({ providerThreads }) => providerThreads),
+                            Effect.orElseSucceed(() => []),
+                          ),
+                        ))
+                          .flat()
+                          .filter(
+                            (providerThread) =>
+                              providerThread.providerSessionId === input.providerSessionId,
+                          );
+                  // The session-wide probe also counts undelivered wake frames and subagents of
+                  // earlier processes, which cannot drain while this hold blocks the next turn.
                   const backgroundBusy =
-                    candidate.runtime.hasPendingBackgroundWork === undefined
-                      ? false
-                      : yield* candidate.runtime.hasPendingBackgroundWork.pipe(
-                          Effect.catchCause(() => Effect.succeed(true)),
-                        );
+                    probeThread !== undefined && ownedProviderThreads.length > 0
+                      ? (yield* Effect.forEach(ownedProviderThreads, (providerThread) =>
+                          probeThread(providerThread, { includeSubagents: true }).pipe(
+                            Effect.catchCause(() => Effect.succeed(true)),
+                          ),
+                        )).some(Boolean)
+                      : candidate.runtime.hasPendingBackgroundWork === undefined
+                        ? false
+                        : yield* candidate.runtime.hasPendingBackgroundWork.pipe(
+                            Effect.catchCause(() => Effect.succeed(true)),
+                          );
                   const sharedBusy = yield* Effect.forEach(
                     [...candidate.attachedThreadIds],
                     (threadId) =>

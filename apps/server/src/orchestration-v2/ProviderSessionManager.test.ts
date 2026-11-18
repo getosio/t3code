@@ -3993,7 +3993,9 @@ it.effect.each(["endpoint", "credential"] as const)(
                 const current = yield* Ref.get(launch);
                 if (cached?.launch === current) return cached.adapter;
                 const base = yield* makeProviderAdapter(state, {
-                  hasPendingBackgroundWork: Ref.get(backgroundBusy),
+                  // Stale session-wide work, such as undelivered wake frames, must not hold a refresh.
+                  hasPendingBackgroundWork: Effect.succeed(true),
+                  hasPendingBackgroundWorkForThread: Ref.get(backgroundBusy),
                 }).pipe(Effect.provideService(McpProviderSessions.McpProviderSessions, mcp));
                 const adapter = {
                   ...base,
@@ -4102,6 +4104,13 @@ it.effect.each(["endpoint", "credential"] as const)(
         };
         yield* eventSink.write({
           events: [
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              occurredAt: now,
+              payload: providerThread,
+            },
             {
               id: yield* idAllocator.allocate.event({ threadId }),
               type: "run.updated",
