@@ -281,7 +281,10 @@ export const makeCliproxyApi = Effect.gen(function* () {
     const response = yield* apiResponse(hub, account, url, data);
     if (response.status_code < 200 || response.status_code >= 300) {
       return yield* new UsageLimitSourceError({
-        detail: `The provider refused the hub request (HTTP ${response.status_code}).`,
+        detail:
+          response.status_code === 429
+            ? "The provider rate-limited this lookup (HTTP 429). Try again later."
+            : `The provider refused this account’s request (HTTP ${response.status_code}).`,
       });
     }
     return response.body;
@@ -403,14 +406,19 @@ export const makeCliproxyApi = Effect.gen(function* () {
       };
     });
     return yield* read.pipe(
-      Effect.orElseSucceed(() => ({
-        ...base,
-        usageLimits: makeUnavailableUsageLimits({
-          checkedAt,
-          reason: "probeFailed",
-          message: "The hub could not read this account's usage.",
+      Effect.catch((error) =>
+        Effect.succeed({
+          ...base,
+          usageLimits: makeUnavailableUsageLimits({
+            checkedAt,
+            reason: "probeFailed",
+            // Source errors here contain only locally generated diagnostics. Schema failures can contain raw inputs.
+            message: isUsageLimitSourceError(error)
+              ? error.detail
+              : "The hub returned unreadable usage data for this account.",
+          }),
         }),
-      })),
+      ),
     );
   });
 
