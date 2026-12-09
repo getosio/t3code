@@ -65,7 +65,7 @@ const RESET_CREDIT_FAILURES = {
   requestFailed: "Claude could not redeem the reset.",
 } as const;
 
-class ClaudeResetCreditError extends Schema.TaggedError<ClaudeResetCreditError>()(
+export class ClaudeResetCreditError extends Schema.TaggedError<ClaudeResetCreditError>()(
   "ClaudeResetCreditError",
   {
     reason: Schema.Literals(
@@ -194,6 +194,31 @@ const CLAIM_OUTCOMES = {
   ineligible: "noCredit",
 } as const satisfies Record<string, ProviderConsumeResetCreditOutcome>;
 
+export function claudeResetCreditClaim(organization: string, grantId: string, requestId: string) {
+  return {
+    url: new URL(
+      `/api/organizations/${encodeURIComponent(organization)}/reset_rate_limits`,
+      API_BASE,
+    ),
+    body: { program: PROGRAM, grant_id: grantId, request_id: requestId },
+  };
+}
+
+export const decodeClaudeResetCreditClaim = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(ClaimResponse),
+);
+
+export function claudeResetCreditOutcome(body: typeof ClaimResponse.Type) {
+  if (body.result === "cooldown") {
+    return Effect.fail(new ClaudeResetCreditError({ reason: "coolingDown" }));
+  }
+  // Unknown outcomes retain the request ID so retries address the same claim.
+  if (body.result === "unavailable") {
+    return Effect.fail(new ClaudeResetCreditError({ reason: "unconfirmed" }));
+  }
+  return Effect.succeed(CLAIM_OUTCOMES[body.result]);
+}
+
 /** requestId is the claim's idempotency key. */
 export const consumeClaudeResetCredit = Effect.fn("consumeClaudeResetCredit")(function* (input: {
   readonly configDir: string;
@@ -215,21 +240,13 @@ export const consumeClaudeResetCredit = Effect.fn("consumeClaudeResetCredit")(fu
   if (!token || !organization) {
     return yield* new ClaudeResetCreditError({ reason: "signedOut" });
   }
+  const claim = claudeResetCreditClaim(organization, input.grantId, input.requestId);
   const client = yield* HttpClient.HttpClient;
   const response = yield* client
     .execute(
-      HttpClientRequest.post(
-        new URL(
-          `/api/organizations/${encodeURIComponent(organization)}/reset_rate_limits`,
-          API_BASE,
-        ),
-      ).pipe(
+      HttpClientRequest.post(claim.url).pipe(
         withClaudeHeaders(token, input.version),
-        HttpClientRequest.bodyJsonUnsafe({
-          program: PROGRAM,
-          grant_id: input.grantId,
-          request_id: input.requestId,
-        }),
+        HttpClientRequest.bodyJsonUnsafe(claim.body),
       ),
     )
     .pipe(
@@ -247,12 +264,5 @@ export const consumeClaudeResetCredit = Effect.fn("consumeClaudeResetCredit")(fu
     Effect.timeout("25 seconds"),
     Effect.mapError((cause) => new ClaudeResetCreditError({ reason: "requestFailed", cause })),
   );
-  if (body.result === "cooldown") {
-    return yield* new ClaudeResetCreditError({ reason: "coolingDown" });
-  }
-  // Unknown outcomes retain the request ID so retries address the same claim.
-  if (body.result === "unavailable") {
-    return yield* new ClaudeResetCreditError({ reason: "unconfirmed" });
-  }
-  return CLAIM_OUTCOMES[body.result];
+  return yield* claudeResetCreditOutcome(body);
 });

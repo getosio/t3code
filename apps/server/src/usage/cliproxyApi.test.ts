@@ -5,6 +5,7 @@ import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
+import * as ResetCreditCoordinator from "../provider/resetCreditCoordinator.ts";
 import { makeCliproxyApi } from "./cliproxyApi.ts";
 
 const config = {
@@ -49,9 +50,10 @@ const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 function fixture(
   options: {
     accounts?: Array<
-      (typeof accounts)[number] & {
+      Omit<(typeof accounts)[number], "email" | "id_token"> & {
         disabled?: boolean;
-        id_token: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
+        email?: string;
+        id_token?: { chatgpt_account_id: string; plan_type?: string; chatgpt_plan_type?: string };
       }
     >;
     upstream?: (request: RequestBody) => { status: number; body: unknown };
@@ -114,7 +116,7 @@ function fixture(
     requests,
     api: makeCliproxyApi.pipe(
       Effect.provideService(HttpClient.HttpClient, http),
-      Effect.provide(NodeCrypto.layer),
+      Effect.provide([NodeCrypto.layer, ResetCreditCoordinator.layerTest]),
     ),
   };
 }
@@ -129,7 +131,7 @@ const unreachableHub = (
       HttpClient.HttpClient,
       HttpClient.make((request) => Effect.fail(fail(request))),
     ),
-    Effect.provide(NodeCrypto.layer),
+    Effect.provide([NodeCrypto.layer, ResetCreditCoordinator.layerTest]),
   );
 
 describe("CLIProxyAPI hub failures", () => {
@@ -184,7 +186,7 @@ describe("CLIProxyAPI hub failures", () => {
       );
       const api = yield* makeCliproxyApi.pipe(
         Effect.provideService(HttpClient.HttpClient, test),
-        Effect.provide(NodeCrypto.layer),
+        Effect.provide([NodeCrypto.layer, ResetCreditCoordinator.layerTest]),
       );
       const error = yield* Effect.flip(api.readAccounts(config));
       expect(error.detail).toContain("401");
@@ -488,6 +490,124 @@ describe("CLIProxyAPI built-in management API", () => {
       const result = yield* api.consume(config, "missing.json", "credit").pipe(Effect.result);
       expect(result._tag).toBe("Failure");
       expect(test.requests).toHaveLength(1);
+    }),
+  );
+});
+
+describe("Claude reset credits through a CLIProxyAPI hub", () => {
+  const account = { id: "claude.json", auth_index: "claude-index", provider: "claude" };
+  const organization = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const usage = {
+    seven_day: { utilization: 100, resets_at: null },
+    cedar_ember: {
+      eligible: true,
+      next_grant_id: "available-grant",
+      grants: [
+        {
+          id: "available-grant",
+          resets_left: 2,
+          usable_now: true,
+          ends_at: "2099-01-01T00:00:00Z",
+        },
+        { id: "paused", resets_left: 4, usable_now: true, paused: true },
+      ],
+    },
+  };
+  const claudeUpstream = (request: RequestBody) => {
+    const url = new URL(request.url!);
+    expect(url.origin).toBe("https://api.anthropic.com");
+    expect(request.auth_index).toBe(account.auth_index);
+    if (url.pathname === "/api/oauth/profile") {
+      return { status: 200, body: { organization: { uuid: organization } } };
+    }
+    expect(url.pathname).toBe("/api/oauth/usage");
+    expect(url.searchParams.get("cedar_ember")).toBe("1");
+    return { status: 200, body: usage };
+  };
+
+  it.effect("lists usable credits without claiming a reset", () =>
+    Effect.gen(function* () {
+      const test = fixture({ accounts: [account], upstream: claudeUpstream });
+      const api = yield* test.api;
+      const [snapshot] = yield* api.readAccounts(config);
+      expect(snapshot?.usageLimits.resetCredits).toEqual({
+        availableCount: 2,
+        nextCreditId: "available-grant",
+        nextExpiresAt: "2099-01-01T00:00:00.000Z",
+      });
+      expect(snapshot?.usageLimits.windows).toMatchObject([{ id: "seven_day", usedPercent: 100 }]);
+      expect(test.requests.filter(({ body }) => body?.method === "POST")).toHaveLength(0);
+    }),
+  );
+
+  it.effect(
+    "uses the selected account's organization and clears the local quota only after success",
+    () =>
+      Effect.gen(function* () {
+        const test = fixture({
+          accounts: [account],
+          upstream: (request) => {
+            if (request.method !== "POST") return claudeUpstream(request);
+            expect(request.auth_index).toBe(account.auth_index);
+            expect(request.url).toBe(
+              `https://api.anthropic.com/api/organizations/${organization}/reset_rate_limits`,
+            );
+            expect(request.header?.["Content-Type"]).toBe("application/json");
+            expect(JSON.parse(request.data!)).toEqual({
+              program: "cedar_ember",
+              grant_id: "available-grant",
+              request_id: expect.any(String),
+            });
+            return { status: 200, body: { result: "reset" } };
+          },
+        });
+        const api = yield* test.api;
+        expect(yield* api.consume(config, account.id, "available-grant")).toEqual({
+          outcome: "reset",
+        });
+        expect(test.requests.at(-1)).toMatchObject({
+          path: "/v0/management/reset-quota",
+          body: { auth_index: account.auth_index },
+        });
+      }),
+  );
+
+  it.effect("rejects a stale grant without a claim or a local quota reset", () =>
+    Effect.gen(function* () {
+      const test = fixture({ accounts: [account], upstream: claudeUpstream });
+      const api = yield* test.api;
+      expect(yield* api.consume(config, account.id, "stale-grant")).toEqual({
+        outcome: "noCredit",
+      });
+      expect(
+        test.requests.some(
+          ({ path, body }) => path.endsWith("/reset-quota") || body?.method === "POST",
+        ),
+      ).toBe(false);
+    }),
+  );
+
+  it.effect("reuses the claim ID after an unconfirmed response", () =>
+    Effect.gen(function* () {
+      const requestIds: string[] = [];
+      const test = fixture({
+        accounts: [account],
+        upstream: (request) => {
+          if (request.method !== "POST") return claudeUpstream(request);
+          requestIds.push(JSON.parse(request.data!).request_id);
+          return {
+            status: 200,
+            body: { result: requestIds.length === 1 ? "unavailable" : "already_used" },
+          };
+        },
+      });
+      const api = yield* test.api;
+      yield* Effect.flip(api.consume(config, account.id, "available-grant"));
+      expect(test.requests.some(({ path }) => path.endsWith("/reset-quota"))).toBe(false);
+      expect(yield* api.consume(config, account.id, "available-grant")).toEqual({
+        outcome: "alreadyRedeemed",
+      });
+      expect(requestIds).toEqual([expect.any(String), requestIds[0]]);
     }),
   );
 });

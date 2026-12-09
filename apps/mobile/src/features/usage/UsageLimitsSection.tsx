@@ -274,7 +274,7 @@ export function ResetCredits(props: {
     if (!readEnvironmentScope(environmentId, AuthProvidersManageScope)) return;
     Dialog.alert(
       "Use a reset credit?",
-      "This redeems one credit on your account and clears the current rate-limit windows. It cannot be undone.",
+      "This redeems one credit on your account and asks the provider to reset the eligible limits. It cannot be undone.",
       [
         { text: "Cancel", style: "cancel" },
         { text: "Use credit", onPress: () => void redeem() },
