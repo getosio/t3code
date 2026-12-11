@@ -37,6 +37,7 @@ import {
   type ThreadNotificationObservation,
 } from "./ThreadNotificationCoordinator.logic";
 import { toastManager } from "./ui/toast";
+import { presentOsioNotification } from "../osio/notify";
 
 interface NotificationState extends ThreadNotificationObservation {
   readonly raw: OrchestrationV2ThreadShell;
@@ -186,6 +187,17 @@ export function startThreadNotifications(
       openToasts.set(toastKey, [...(openToasts.get(toastKey) ?? []), toastId]);
       return;
     }
+    if (
+      presentOsioNotification({
+        environmentId,
+        threadId: thread.id,
+        title,
+        body: thread.title,
+        kind,
+        status,
+      })
+    )
+      return;
     if (
       !hasDesktopNotifications(mode) ||
       (document.visibilityState === "visible" && document.hasFocus()) ||
