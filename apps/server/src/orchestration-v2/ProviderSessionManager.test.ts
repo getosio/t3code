@@ -5525,3 +5525,46 @@ it.effect(
       );
     }),
 );
+
+it.effect.each(["stop", "logout"] as const)(
+  "ProviderSessionManagerV2 cancels pending startup after %s",
+  (cancellation) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const entered = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      yield* Effect.gen(function* () {
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make("freshness-cancel");
+        const now = yield* DateTime.now;
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now })],
+        });
+        const opening = yield* manager
+          .open({ threadId, providerSessionId, modelSelection, runtimePolicy })
+          .pipe(Effect.exit, Effect.forkChild);
+        yield* Deferred.await(entered);
+        if (cancellation === "stop") yield* manager.close(providerSessionId);
+        else yield* manager.closeInstance(modelSelection.instanceId);
+        yield* Deferred.succeed(resume, undefined);
+        assert.isTrue(Exit.isFailure(yield* Fiber.join(opening)));
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.strictEqual((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            beforeOpen: () =>
+              Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(resume))),
+          }),
+        ),
+      );
+    }),
+);
