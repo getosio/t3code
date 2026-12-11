@@ -31,6 +31,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientResponse } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as ResetCreditCoordinator from "../provider/resetCreditCoordinator.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as UsageLimitSources from "./UsageLimitSources.ts";
 
@@ -117,6 +118,7 @@ it.effect("keeps malformed source URLs encodable for config subscribers", () =>
         HttpClient.make(() => Effect.die("Unexpected network request")),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   ),
 );
@@ -195,6 +197,7 @@ it.effect("publishes validated HTTP quotas as display-only accounts", () => {
       }),
       Layer.succeed(HttpClient.HttpClient, client),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -245,6 +248,7 @@ it.effect("names an anonymous HTTP quota source by its exact path", () =>
         ),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   ),
 );
@@ -311,6 +315,7 @@ it.effect("reads a management key from its secret provider", () => {
         ),
       ),
       NodeCrypto.layer,
+      ResetCreditCoordinator.layerTest,
     ]),
   );
 });
@@ -625,6 +630,7 @@ it.effect(
         }),
         Layer.succeed(HttpClient.HttpClient, client),
         NodeCrypto.layer,
+        ResetCreditCoordinator.layerTest,
       ]),
     );
   },
@@ -711,6 +717,7 @@ it.effect(
         }),
         Layer.succeed(HttpClient.HttpClient, client),
         NodeCrypto.layer,
+        ResetCreditCoordinator.layerTest,
       ]),
     );
   },
@@ -807,6 +814,7 @@ it.effect(
         }),
         Layer.succeed(HttpClient.HttpClient, client),
         NodeCrypto.layer,
+        ResetCreditCoordinator.layerTest,
       ]),
     );
   },
