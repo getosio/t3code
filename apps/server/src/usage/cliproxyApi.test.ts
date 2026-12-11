@@ -248,10 +248,25 @@ describe("CLIProxyAPI built-in management API", () => {
       const { accounts: result } = yield* api.readAccounts(config);
       expect(result[0]?.usageLimits.unavailable).toEqual({
         reason: "probeFailed",
-        message: "The provider refused the hub request (HTTP 401).",
+        message: "The provider refused this account’s request (HTTP 401).",
       });
       expect(result[1]?.usageLimits.windows[0]?.usedPercent).toBe(12);
       expect(encodeJson(result)).not.toContain("do-not-publish");
+    }),
+  );
+
+  it.effect("distinguishes a throttled usage lookup from an unreadable provider payload", () =>
+    Effect.gen(function* () {
+      const test = fixture({
+        upstream: (request) =>
+          request.auth_index === "a"
+            ? { status: 429, body: { error: "private-provider-text" } }
+            : { status: 200, body: { rate_limit: "private-provider-text" } },
+      });
+      const { accounts: result } = yield* (yield* test.api).readAccounts(config);
+      expect(result[0]?.usageLimits.unavailable?.message).toContain("HTTP 429");
+      expect(result[1]?.usageLimits.unavailable?.message).toContain("unreadable usage data");
+      expect(encodeJson(result)).not.toContain("private-provider-text");
     }),
   );
 
